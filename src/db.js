@@ -15,14 +15,15 @@ function sslConfig() {
   return { rejectUnauthorized };
 }
 
+
 const pool = new Pool({
   connectionString: databaseUrl,
   ssl: sslConfig(),
   max: Number(process.env.PG_POOL_MAX || 5),
   idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 15_000,
-  statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 30_000),
 });
+
 
 pool.on("error", (err) => {
   console.error("Idle PostgreSQL client error:", err.message);
