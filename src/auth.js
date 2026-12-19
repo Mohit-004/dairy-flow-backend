@@ -1,66 +1,40 @@
 const crypto = require("crypto");
+const { promisify } = require("util");
 
-const ENV_JWT_SECRET = (process.env.JWT_SECRET || "").trim();
-const JWT_SECRET =
-  ENV_JWT_SECRET || crypto.randomBytes(32).toString("hex");
-const USING_EPHEMERAL_SECRET = !ENV_JWT_SECRET;
-const TOKEN_TTL_SECONDS = Math.max(
-  300,
-  Number(process.env.JWT_EXPIRES_SECONDS || 30 * 24 * 60 * 60)
-);
+const scrypt = promisify(crypto.scrypt);
+const secret = String(process.env.JWT_SECRET || "").trim();
+if (secret.length < 32) {
+  throw new Error("JWT_SECRET must be configured with at least 32 characters.");
+}
+const ttl = Math.max(300, Number(process.env.JWT_EXPIRES_SECONDS || 86400 * 30));
 
-function base64UrlEncode(input) {
-  return Buffer.from(input)
-    .toString("base64")
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
+function b64url(value) {
+  return Buffer.from(value).toString("base64url");
 }
 
-function base64UrlDecode(input) {
-  let b64 = input.replace(/-/g, "+").replace(/_/g, "/");
-  while (b64.length % 4 !== 0) b64 += "=";
-  return Buffer.from(b64, "base64").toString("utf8");
-}
-
-function hashPassword(password) {
+async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
-  return `scrypt$${salt}$${derived}`;
+  const derived = await scrypt(password, salt, 64);
+  return `scrypt$${salt}$${Buffer.from(derived).toString("hex")}`;
 }
 
-function verifyPassword(password, storedHash) {
-  if (typeof storedHash !== "string" || !storedHash.startsWith("scrypt$")) {
-    return false;
-  }
-  const parts = storedHash.split("$");
-  if (parts.length !== 3) return false;
-  const [, salt, hexHash] = parts;
-  const expected = Buffer.from(hexHash, "hex");
-  const derived = crypto.scryptSync(password, salt, expected.length);
-  if (expected.length !== derived.length) return false;
-  return crypto.timingSafeEqual(expected, derived);
+async function verifyPassword(password, stored) {
+  if (typeof stored !== "string") return false;
+  const parts = stored.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const expected = Buffer.from(parts[2], "hex");
+  if (expected.length !== 64) return false;
+  const actual = Buffer.from(await scrypt(password, parts[1], 64));
+  return crypto.timingSafeEqual(expected, actual);
 }
 
 function signToken(claims) {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const expSec = nowSec + TOKEN_TTL_SECONDS;
-  const header = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const payload = base64UrlEncode(
-    JSON.stringify({ ...claims, iat: nowSec, exp: expSec })
-  );
-  const signingInput = `${header}.${payload}`;
-  const signature = crypto
-    .createHmac("sha256", JWT_SECRET)
-    .update(signingInput)
-    .digest("base64")
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
-  return {
-    token: `${signingInput}.${signature}`,
-    expiresAt: expSec * 1000,
-  };
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = b64url(JSON.stringify({ ...claims, iat: now, exp: now + ttl }));
+  const input = `${header}.${payload}`;
+  const signature = crypto.createHmac("sha256", secret).update(input).digest("base64url");
+  return { token: `${input}.${signature}`, expiresAt: (now + ttl) * 1000 };
 }
 
 function verifyToken(token) {
@@ -68,29 +42,18 @@ function verifyToken(token) {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [header, payload, signature] = parts;
-  if (!header || !payload || !signature) return null;
-
-  const signingInput = `${header}.${payload}`;
-  const expectedSig = crypto
-    .createHmac("sha256", JWT_SECRET)
-    .update(signingInput)
-    .digest("base64")
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
-
-  const sigBuf = Buffer.from(signature);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length) return null;
-  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-
   try {
-    const parsedHeader = JSON.parse(base64UrlDecode(header));
-    if (parsedHeader.alg !== "HS256") return null;
-    const claims = JSON.parse(base64UrlDecode(payload));
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (!claims.exp || nowSec >= claims.exp) return null;
-    if (!claims.sub || !claims.dairyId) return null;
+    const parsedHeader = JSON.parse(Buffer.from(header, "base64url").toString("utf8"));
+    if (parsedHeader.alg !== "HS256" || parsedHeader.typ !== "JWT") return null;
+
+    const input = `${header}.${payload}`;
+    const expected = crypto.createHmac("sha256", secret).update(input).digest();
+    const actual = Buffer.from(signature, "base64url");
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const now = Math.floor(Date.now() / 1000);
+    if (!claims.sub || !claims.dairyId || !Number.isFinite(claims.exp) || now >= claims.exp) return null;
     return claims;
   } catch {
     return null;
@@ -100,18 +63,11 @@ function verifyToken(token) {
 function requireAuth(req, res, next) {
   const header = req.headers.authorization || "";
   if (!header.startsWith("Bearer ")) {
-    return res.status(401).json({
-      ok: false,
-      error: "Sign in required. Missing Bearer token.",
-    });
+    return res.status(401).json({ ok: false, error: "Bearer token required." });
   }
-  const token = header.slice("Bearer ".length).trim();
-  const claims = verifyToken(token);
+  const claims = verifyToken(header.slice(7).trim());
   if (!claims) {
-    return res.status(401).json({
-      ok: false,
-      error: "Session expired or invalid token. Please sign in again.",
-    });
+    return res.status(401).json({ ok: false, error: "Invalid or expired session. Sign in again." });
   }
   req.auth = {
     accountId: claims.sub,
@@ -122,11 +78,4 @@ function requireAuth(req, res, next) {
   return next();
 }
 
-module.exports = {
-  hashPassword,
-  verifyPassword,
-  signToken,
-  verifyToken,
-  requireAuth,
-  USING_EPHEMERAL_SECRET,
-};
+module.exports = { hashPassword, verifyPassword, signToken, verifyToken, requireAuth };

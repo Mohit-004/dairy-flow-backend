@@ -52,22 +52,61 @@ function assertTenant(row, dairyId, tableName) {
   }
 }
 
-async function processSyncPayload(pool, body) {
+async function processSyncPayload(pool, body, auth) {
   if (!body || typeof body !== "object") {
     throw new Error("Request body must be a JSON object.");
   }
 
   const syncBatchId = asNonEmptyString(body.syncBatchId, "syncBatchId");
   const dairyId = asNonEmptyString(body.dairyId, "dairyId");
-  const triggerType =
-    body.triggerType === "SCHEDULED" ? "SCHEDULED" : "MANUAL";
+  const triggerType = ["MANUAL", "SCHEDULED", "BACKGROUND"].includes(body.triggerType)
+    ? body.triggerType
+    : "MANUAL";
   const clientTimestamp = asInteger(body.clientTimestamp, Date.now());
   const appVersion = asOptionalString(body.appVersion);
+  const deviceId = asNonEmptyString(body.deviceId, "deviceId");
+  if (!auth || auth.dairyId !== dairyId) {
+    const error = new Error("Authenticated dairy does not match sync payload.");
+    error.statusCode = 403;
+    throw error;
+  }
   const counts = {};
 
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query(
+      `SELECT set_config('app.dairy_id',$1,true),
+              set_config('app.user_id',$2,true),
+              set_config('app.user_role',$3,true)`,
+      [dairyId, auth.accountId || "", auth.role || "OWNER"]
+    );
+
+    const device = await client.query(
+      `SELECT id FROM device_registrations
+       WHERE id=$1 AND dairy_id=$2 AND is_active=TRUE`,
+      [deviceId, dairyId]
+    );
+    if (device.rowCount !== 1) {
+      const error = new Error("Device is not registered or has been deactivated.");
+      error.statusCode = 403;
+      throw error;
+    }
+
+    // Batch-level idempotency: retries with the same device + batch ID are not
+    // applied twice. A mutation row is committed atomically with the batch.
+    const mutation = await client.query(
+      `INSERT INTO sync_mutations
+       (dairy_id,device_id,mutation_id,entity_type,record_id,operation)
+       VALUES ($1,$2,$3,'BATCH',$3,'INSERT')
+       ON CONFLICT (dairy_id,device_id,mutation_id) DO NOTHING
+       RETURNING id`,
+      [dairyId, deviceId, syncBatchId]
+    );
+    if (mutation.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return { syncBatchId, dairyId, deviceId, duplicate: true, totalProcessed: 0, counts: {} };
+    }
 
     // 1. Dairy Profile (always upserted first so FK references succeed)
     const dp = body.dairyProfile;
@@ -204,7 +243,6 @@ async function processSyncPayload(pool, body) {
           category = EXCLUDED.category,
           unit = EXCLUDED.unit,
           cost_per_unit = EXCLUDED.cost_per_unit,
-          current_stock = EXCLUDED.current_stock,
           minimum_stock = EXCLUDED.minimum_stock,
           supplier_name = EXCLUDED.supplier_name,
           notes = EXCLUDED.notes,
@@ -238,31 +276,41 @@ async function processSyncPayload(pool, body) {
     const rmMovements = asArray(body.rawMaterialMovements);
     for (const m of rmMovements) {
       assertTenant(m, dairyId, "rawMaterialMovements");
-      await client.query(
-        `INSERT INTO raw_material_movements (
-          id, dairy_id, raw_material_id, raw_material_name_snapshot, movement_type,
-          quantity_delta, stock_after, unit_cost, reference_id, reason,
-          movement_date, created_by_user_id, created_by_name, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-        ON CONFLICT (id) DO NOTHING`,
-        [
-          asNonEmptyString(m.id, "rawMaterialMovements.id"),
-          dairyId,
-          asNonEmptyString(m.rawMaterialId, "rawMaterialMovements.rawMaterialId"),
-          asOptionalString(m.rawMaterialNameSnapshot) || "",
-          asNonEmptyString(m.movementType, "rawMaterialMovements.movementType"),
-          asNumber(m.quantityDelta),
-          asNumber(m.stockAfter),
-          asNumber(m.unitCost),
-          asOptionalString(m.referenceId),
-          asOptionalString(m.reason) || "",
-          asInteger(m.movementDate, clientTimestamp),
-          asOptionalString(m.createdByUserId),
-          asOptionalString(m.createdByName),
-          asInteger(m.createdAt, clientTimestamp),
-          asInteger(m.updatedAt, clientTimestamp),
-        ]
+      const movementId = asNonEmptyString(m.id, "rawMaterialMovements.id");
+      const materialId = asNonEmptyString(m.rawMaterialId, "rawMaterialMovements.rawMaterialId");
+      const delta = asNumber(m.quantityDelta, NaN);
+      if (!Number.isFinite(delta) || delta === 0) throw new Error("Invalid raw material movement quantity.");
+      const exists = await client.query(
+        `SELECT id FROM raw_material_movements WHERE id=$1 AND dairy_id=$2`,
+        [movementId, dairyId]
       );
+      if (exists.rowCount === 0) {
+        const locked = await client.query(
+          `SELECT current_stock FROM raw_materials
+           WHERE id=$1 AND dairy_id=$2 AND is_deleted=FALSE FOR UPDATE`,
+          [materialId, dairyId]
+        );
+        if (locked.rowCount !== 1) throw new Error("Raw material not found for stock movement.");
+        const stockAfter = Number(locked.rows[0].current_stock) + delta;
+        if (stockAfter < 0) throw new Error("Raw material stock cannot become negative.");
+        await client.query(
+          `UPDATE raw_materials SET current_stock=$1 WHERE id=$2 AND dairy_id=$3`,
+          [stockAfter, materialId, dairyId]
+        );
+        await client.query(
+          `INSERT INTO raw_material_movements (
+            id,dairy_id,raw_material_id,raw_material_name_snapshot,movement_type,
+            quantity_delta,stock_after,unit_cost,reference_id,reason,movement_date,
+            created_by_user_id,created_by_name,created_at,updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          [movementId,dairyId,materialId,asOptionalString(m.rawMaterialNameSnapshot)||"",
+           asNonEmptyString(m.movementType,"rawMaterialMovements.movementType"),
+           delta,stockAfter,asNumber(m.unitCost),asOptionalString(m.referenceId),
+           asOptionalString(m.reason)||"",asInteger(m.movementDate,clientTimestamp),
+           auth.accountId || asOptionalString(m.createdByUserId),asOptionalString(m.createdByName),
+           asInteger(m.createdAt,clientTimestamp),asInteger(m.updatedAt,clientTimestamp)]
+        );
+      }
     }
     counts.rawMaterialMovements = rmMovements.length;
 
@@ -284,7 +332,6 @@ async function processSyncPayload(pool, body) {
           unit = EXCLUDED.unit,
           purchase_price = EXCLUDED.purchase_price,
           selling_price = EXCLUDED.selling_price,
-          current_stock = EXCLUDED.current_stock,
           minimum_stock = EXCLUDED.minimum_stock,
           is_active = EXCLUDED.is_active,
           is_deleted = EXCLUDED.is_deleted,
@@ -552,31 +599,78 @@ async function processSyncPayload(pool, body) {
     const stockMovements = asArray(body.stockMovements);
     for (const m of stockMovements) {
       assertTenant(m, dairyId, "stockMovements");
-      await client.query(
-        `INSERT INTO stock_movements (
-          id, dairy_id, product_id, movement_type, quantity_delta, stock_after,
-          unit_cost, reference_id, reason, movement_date, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-        ON CONFLICT (id) DO NOTHING`,
-        [
-          asNonEmptyString(m.id, "stockMovements.id"),
-          dairyId,
-          asNonEmptyString(m.productId, "stockMovements.productId"),
-          asNonEmptyString(m.movementType, "stockMovements.movementType"),
-          asNumber(m.quantityDelta),
-          asNumber(m.stockAfter),
-          asNumber(m.unitCost),
-          asOptionalString(m.referenceId),
-          asOptionalString(m.reason) || "",
-          asInteger(m.movementDate, clientTimestamp),
-          asInteger(m.createdAt, clientTimestamp),
-          asInteger(m.updatedAt, clientTimestamp),
-        ]
+      const movementId = asNonEmptyString(m.id, "stockMovements.id");
+      const productId = asNonEmptyString(m.productId, "stockMovements.productId");
+      const delta = asNumber(m.quantityDelta, NaN);
+      if (!Number.isFinite(delta) || delta === 0) throw new Error("Invalid product stock movement quantity.");
+      const exists = await client.query(
+        `SELECT id FROM stock_movements WHERE id=$1 AND dairy_id=$2`,
+        [movementId, dairyId]
       );
+      if (exists.rowCount === 0) {
+        const locked = await client.query(
+          `SELECT current_stock FROM products
+           WHERE id=$1 AND dairy_id=$2 AND is_deleted=FALSE FOR UPDATE`,
+          [productId, dairyId]
+        );
+        if (locked.rowCount !== 1) throw new Error("Product not found for stock movement.");
+        const stockAfter = Number(locked.rows[0].current_stock) + delta;
+        if (stockAfter < 0) throw new Error("Product stock cannot become negative.");
+        await client.query(
+          `UPDATE products SET current_stock=$1 WHERE id=$2 AND dairy_id=$3`,
+          [stockAfter, productId, dairyId]
+        );
+        await client.query(
+          `INSERT INTO stock_movements (
+            id,dairy_id,product_id,product_name_snapshot,movement_type,quantity_delta,
+            stock_after,unit_cost,reference_id,reference_number,reason,movement_date,
+            created_by_user_id,created_by_name,created_at,updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+          [movementId,dairyId,productId,asOptionalString(m.productNameSnapshot),
+           asNonEmptyString(m.movementType,"stockMovements.movementType"),delta,stockAfter,
+           asNumber(m.unitCost),asOptionalString(m.referenceId),asOptionalString(m.referenceNumber),
+           asOptionalString(m.reason)||"",asInteger(m.movementDate,clientTimestamp),
+           auth.accountId || asOptionalString(m.createdByUserId),asOptionalString(m.createdByName),
+           asInteger(m.createdAt,clientTimestamp),asInteger(m.updatedAt,clientTimestamp)]
+        );
+      }
     }
     counts.stockMovements = stockMovements.length;
 
-    // 14. Activity Logs
+    // 14. Payment ledger events (append-only; retries are idempotent by row ID).
+    const paymentTransactions = asArray(body.paymentTransactions);
+    for (const payment of paymentTransactions) {
+      assertTenant(payment, dairyId, "paymentTransactions");
+      await client.query(
+        `INSERT INTO payment_transactions (
+          id,dairy_id,transaction_number,direction,source_type,source_id,
+          payment_method,amount,transaction_date,reference_number,receipt_uri,
+          notes,is_reversed,created_by_user_id,created_by_name,created_at,updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+        ON CONFLICT (id) DO NOTHING`,
+        [
+          asNonEmptyString(payment.id, "paymentTransactions.id"), dairyId,
+          asNonEmptyString(payment.transactionNumber, "paymentTransactions.transactionNumber"),
+          asNonEmptyString(payment.direction, "paymentTransactions.direction"),
+          asNonEmptyString(payment.sourceType, "paymentTransactions.sourceType"),
+          asOptionalString(payment.sourceId),
+          asNonEmptyString(payment.paymentMethod, "paymentTransactions.paymentMethod"),
+          asNumber(payment.amount),
+          asInteger(payment.transactionDate, clientTimestamp),
+          asOptionalString(payment.referenceNumber),
+          asOptionalString(payment.receiptUri),
+          asOptionalString(payment.notes) || "",
+          asBool(payment.isReversed, false),
+          asOptionalString(payment.createdByUserId),
+          asOptionalString(payment.createdByName),
+          asInteger(payment.createdAt, clientTimestamp),
+          asInteger(payment.updatedAt, clientTimestamp),
+        ]
+      );
+    }
+    counts.paymentTransactions = paymentTransactions.length;
+
+    // 15. Activity Logs
     const activityLogs = asArray(body.activityLogs);
     for (const a of activityLogs) {
       assertTenant(a, dairyId, "activityLogs");
@@ -600,7 +694,7 @@ async function processSyncPayload(pool, body) {
     }
     counts.activityLogs = activityLogs.length;
 
-    // 15. Deleted Records Tombstones
+    // 16. Deleted Records Tombstones
     const deletedRecords = asArray(body.deletedRecords);
     for (const d of deletedRecords) {
       assertTenant(d, dairyId, "deletedRecords");
@@ -623,17 +717,22 @@ async function processSyncPayload(pool, body) {
 
     const totalProcessed = Object.values(counts).reduce((sum, n) => sum + n, 0);
 
-    // 16. Sync Batch Audit Log
+    // 17. Sync Batch Audit Log
     await client.query(
       `INSERT INTO sync_batches (
-        sync_batch_id, dairy_id, trigger_type, record_count, app_version, client_timestamp
-      ) VALUES ($1,$2,$3,$4,$5,$6)
+        sync_batch_id, dairy_id, device_id, trigger_type, record_count, app_version, client_timestamp, status
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,'SUCCEEDED')
       ON CONFLICT (sync_batch_id) DO NOTHING`,
-      [syncBatchId, dairyId, triggerType, totalProcessed, appVersion, clientTimestamp]
+      [syncBatchId, dairyId, deviceId, triggerType, totalProcessed, appVersion, clientTimestamp]
+    );
+    await client.query(
+      `UPDATE sync_mutations SET sync_batch_id=$1
+       WHERE dairy_id=$2 AND device_id=$3 AND mutation_id=$1`,
+      [syncBatchId, dairyId, deviceId]
     );
 
     await client.query("COMMIT");
-    return { syncBatchId, dairyId, triggerType, totalProcessed, counts };
+    return { syncBatchId, dairyId, deviceId, triggerType, totalProcessed, counts };
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
@@ -642,4 +741,66 @@ async function processSyncPayload(pool, body) {
   }
 }
 
-module.exports = { processSyncPayload };
+
+const PULL_TABLES = new Set([
+  "dairies", "staff", "categories", "raw_materials", "raw_material_movements",
+  "products", "purchases", "purchase_returns", "productions", "sales",
+  "sales_returns", "expenses", "payment_transactions", "stock_movements",
+]);
+
+async function pullChanges(pool, auth, cursor, limit) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `SELECT set_config('app.dairy_id',$1,true),
+              set_config('app.user_id',$2,true),
+              set_config('app.user_role',$3,true)`,
+      [auth.dairyId, auth.accountId || "", auth.role || "OWNER"]
+    );
+
+    const eventsResult = await client.query(
+      `SELECT change_id,entity_type,record_id,operation,record_version,changed_at
+       FROM change_events
+       WHERE dairy_id=$1 AND change_id>$2
+       ORDER BY change_id ASC
+       LIMIT $3`,
+      [auth.dairyId, cursor, limit]
+    );
+
+    const changes = [];
+    for (const event of eventsResult.rows) {
+      let record = null;
+      if (event.operation !== "DELETE" && PULL_TABLES.has(event.entity_type)) {
+        const row = event.entity_type === "dairies"
+          ? await client.query(
+              `SELECT to_jsonb(t) AS record FROM dairies t WHERE t.id=$1`,
+              [event.record_id]
+            )
+          : await client.query(
+              `SELECT to_jsonb(t) AS record FROM ${event.entity_type} t
+               WHERE t.id=$1 AND t.dairy_id=$2`,
+              [event.record_id, auth.dairyId]
+            );
+        record = row.rows[0]?.record || null;
+      }
+      changes.push({ ...event, record });
+    }
+
+    const nextCursor = changes.length ? String(changes[changes.length - 1].change_id) : String(cursor);
+    await client.query("COMMIT");
+    return {
+      changes,
+      nextCursor,
+      hasMore: changes.length === limit,
+    };
+  } catch (err) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+module.exports = { processSyncPayload, pullChanges };
+

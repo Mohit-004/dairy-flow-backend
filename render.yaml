@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: dairyflow-sync-api
+    name: dairyflow-api
     runtime: node
     plan: free
     buildCommand: npm install
@@ -13,9 +13,11 @@ services:
         generateValue: true
       - key: JWT_EXPIRES_SECONDS
         value: "2592000"
-      - key: AUTO_MIGRATE
-        value: "true"
       - key: DATABASE_SSL
         value: "true"
+      - key: DATABASE_SSL_REJECT_UNAUTHORIZED
+        value: "true"
+      - key: PG_POOL_MAX
+        value: "5"
       - key: NODE_ENV
-        value: "production"
+        value: production
