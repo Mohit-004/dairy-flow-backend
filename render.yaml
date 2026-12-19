@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: dairyflow-sync-api
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_SECONDS
+        value: "2592000"
+      - key: AUTO_MIGRATE
+        value: "true"
+      - key: DATABASE_SSL
+        value: "true"
+      - key: NODE_ENV
+        value: "production"
